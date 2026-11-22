@@ -301,6 +301,8 @@ export class AutoHideManager {
                     trackFullscreen: true,
                 });
             } catch (e) {}
+
+            this._placePanelBelowKeyboard();
         }
 
         this._panelVisible = true;
@@ -335,6 +337,17 @@ export class AutoHideManager {
         panelBox.reactive = Boolean(visible && !dynamicWidth);
     }
 
+    _placePanelBelowKeyboard() {
+        const panelBox = Main.layoutManager.panelBox;
+        const keyboardBox = Main.layoutManager.keyboardBox;
+        if (!panelBox || !keyboardBox) return;
+
+        const parent = panelBox.get_parent();
+        if (parent && keyboardBox.get_parent() === parent) {
+            parent.set_child_below_sibling(panelBox, keyboardBox);
+        }
+    }
+
     _animatePanel(destination, immediate, duration, mode) {
         const panelBox = Main.layoutManager.panelBox;
         if (!panelBox) return;
@@ -352,15 +365,7 @@ export class AutoHideManager {
 
         if (destination === this._yShow) {
             panelBox.visible = true;
-            const parent = panelBox.get_parent();
-            if (parent) {
-                const keyboardBox = Main.layoutManager.keyboardBox;
-                if (keyboardBox && keyboardBox.get_parent() === parent) {
-                    parent.set_child_below_sibling(panelBox, keyboardBox);
-                } else {
-                    parent.set_child_above_sibling(panelBox, null);
-                }
-            }
+            this._placePanelBelowKeyboard();
         }
 
         if (immediate) {
@@ -531,6 +536,8 @@ export class AutoHideManager {
             affectsStruts: !this._autohideEnabled,
             trackFullscreen: true,
         });
+
+        this._placePanelBelowKeyboard();
 
         if (!this._autohideEnabled) {
             panelBox.translation_y = 0;
