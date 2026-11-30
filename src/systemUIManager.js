@@ -175,7 +175,10 @@ export class SystemUIManager {
         } else {
             const autoHideManager = this._extension._autoHideManager;
             autoHideManager?._beginOverviewExit();
-            Main.panel.visible = !autoHideManager?._autohideEnabled;
+
+            if (!autoHideManager?._autohideEnabled) {
+                Main.panel.visible = true;
+            }
         }
 
         if (this._extension._taskbar)
