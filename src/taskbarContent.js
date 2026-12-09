@@ -56,6 +56,8 @@ const TaskbarContent = GObject.registerClass(
             this._extension = extension;
             this._settings = settings;
             this._buttons = new Map();
+            this._runningAppOrder = new Map();
+            this._nextRunningAppOrder = 0;
             this._temporaryFavorites = new Set();
             this._dragActive = false;
             this._pendingRedisplay = false;
@@ -178,6 +180,49 @@ const TaskbarContent = GObject.registerClass(
             this._redisplay();
         }
 
+        _getAppLaunchSequence(app) {
+            let firstSequence = Number.POSITIVE_INFINITY;
+            const windows = app.get_windows?.() ?? [];
+
+            for (const window of windows) {
+                if (typeof window?.get_stable_sequence !== "function")
+                    continue;
+
+                const sequence = window.get_stable_sequence();
+                if (Number.isFinite(sequence) && sequence < firstSequence)
+                    firstSequence = sequence;
+            }
+
+            return firstSequence;
+        }
+
+        _updateRunningAppOrder(runningApps) {
+            const activeApps = new Set(runningApps);
+
+            for (const app of this._runningAppOrder.keys()) {
+                if (!activeApps.has(app))
+                    this._runningAppOrder.delete(app);
+            }
+
+            const newApps = runningApps.filter(
+                (app) => !this._runningAppOrder.has(app),
+            );
+
+            // Seed existing apps by first-window creation order; keep later launches stable.
+            newApps.sort(
+                (a, b) =>
+                    this._getAppLaunchSequence(a) -
+                    this._getAppLaunchSequence(b),
+            );
+
+            for (const app of newApps) {
+                this._runningAppOrder.set(
+                    app,
+                    this._nextRunningAppOrder++,
+                );
+            }
+        }
+
         _updateAllIndicators() {
             if (!this._buttons) return;
             for (let [app, btn] of this._buttons.entries()) {
@@ -226,6 +271,13 @@ const TaskbarContent = GObject.registerClass(
                 ? appFavoritesInstance.getFavorites()
                 : [];
             let runningApps = Shell.AppSystem.get_default().get_running() || [];
+            this._updateRunningAppOrder(runningApps);
+            runningApps.sort(
+                (a, b) =>
+                    this._runningAppOrder.get(a) -
+                    this._runningAppOrder.get(b),
+            );
+
             let allApps = [...favs];
 
             for (let app of runningApps) {
@@ -386,6 +438,8 @@ const TaskbarContent = GObject.registerClass(
             }
 
             this._buttons.clear();
+            this._runningAppOrder.clear();
+            this._nextRunningAppOrder = 0;
 
             this._onDragActiveChange = null;
             this._onButtonAdded = null;
