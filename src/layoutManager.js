@@ -10,9 +10,7 @@ export class LayoutManager {
         this._extension = extension;
         this._masterContainerBaseStyle = "";
         this._themePanelBaseColor = null;
-        this._originalPanelReactive = Main.panel
-            ? Main.panel.reactive
-            : null;
+        this._originalPanelReactive = Main.panel ? Main.panel.reactive : null;
     }
 
     _invalidateThemePanelBaseColor() {
@@ -142,14 +140,153 @@ export class LayoutManager {
         return `${baseStyle}background-color: rgba(${Math.round(base.red)}, ${Math.round(base.green)}, ${Math.round(base.blue)}, ${alpha});`;
     }
 
-    _updatePanelAdaptiveColor() {
-        const mc = this._extension?._masterContainer;
-        if (!mc || !this._masterContainerBaseStyle) return;
-        mc.style = this._composeMasterContainerStyle(
-            this._masterContainerBaseStyle,
+    _getAdaptiveStatusAreaBackgroundStyle() {
+        const settings = this._extension?._settings;
+        if (!settings || !settings.get_boolean("panel-adaptive-color-enabled"))
+            return null;
+
+        let red;
+        let green;
+        let blue;
+        let alpha;
+
+        // Reuse the exact adaptive color already painted on the panel.
+        const adaptiveStyle = this._getAdaptiveOverlayColor();
+        const match = adaptiveStyle?.match(
+            /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)/,
+        );
+
+        if (match) {
+            red = Number(match[1]);
+            green = Number(match[2]);
+            blue = Number(match[3]);
+            alpha = Number(match[4]);
+        } else {
+            // Match the panel's theme-color fallback when no app color is available.
+            const base = this._getThemePanelBaseColor();
+            const transparency = Math.max(
+                0,
+                Math.min(
+                    100,
+                    settings.get_int("panel-background-transparency"),
+                ),
+            );
+            red = Math.round(base.red);
+            green = Math.round(base.green);
+            blue = Math.round(base.blue);
+            alpha = (base.alpha / 255) * ((100 - transparency) / 100);
+        }
+
+        // Make the status buttons subtly lighter while retaining panel opacity.
+        const lighten = (value) => Math.min(255, Math.round(value) + 5);
+        red = lighten(red);
+        green = lighten(green);
+        blue = lighten(blue);
+
+        return (
+            `background-color: rgba(${red}, ${green}, ${blue}, ${alpha.toFixed(3)}) !important; ` +
+            "background-image: none !important;"
         );
     }
 
+    _updateAdaptiveStatusAreaColors() {
+        const statusArea = Main.panel?.statusArea;
+        if (!statusArea) return;
+
+        if (!this._statusAreaStyleSnapshots)
+            this._statusAreaStyleSnapshots = new Map();
+
+        // Discover standard GNOME and third-party PanelMenu.Button actors.
+        // Media Label is excluded because it owns its own adaptive palette and
+        // hover/pressed background controller.
+        const targets = new Set();
+
+        for (const [role, indicator] of Object.entries(statusArea)) {
+            if (
+                !indicator ||
+                indicator.is_finalized?.() ||
+                indicator.is_destroyed?.()
+            )
+                continue;
+
+            const isMediaLabel =
+                /media[-_]label@local/i.test(role) ||
+                indicator.has_style_class_name?.("mpris-indicator-main-button");
+            if (isMediaLabel) continue;
+
+            if (typeof indicator.set_style !== "function") continue;
+            if (
+                typeof indicator.has_style_class_name === "function" &&
+                !indicator.has_style_class_name("panel-button")
+            ) {
+                continue;
+            }
+
+            // GNOME draws the date-menu background on the .clock label, not
+            // on DateMenuButton itself. This keeps the DND/messages indicator
+            // outside the highlighted background, as intended by the Shell theme.
+            const target =
+                role === "dateMenu"
+                    ? (indicator._clockDisplay ?? indicator)
+                    : indicator;
+
+            if (
+                target &&
+                typeof target.set_style === "function" &&
+                !target.is_finalized?.() &&
+                !target.is_destroyed?.()
+            ) {
+                targets.add(target);
+            }
+        }
+
+        const adaptiveStyle = this._getAdaptiveStatusAreaBackgroundStyle();
+
+        for (const target of targets) {
+            if (!this._statusAreaStyleSnapshots.has(target)) {
+                let originalStyle = null;
+                try {
+                    originalStyle = target.get_style?.() ?? null;
+                } catch (e) {}
+                this._statusAreaStyleSnapshots.set(target, originalStyle);
+            }
+
+            const originalStyle = this._statusAreaStyleSnapshots.get(target);
+            if (!adaptiveStyle) {
+                target.set_style(originalStyle ?? null);
+                continue;
+            }
+
+            const baseStyle = originalStyle
+                ? `${originalStyle}${originalStyle.trimEnd().endsWith(";") ? "" : ";"} `
+                : "";
+            target.set_style(`${baseStyle}${adaptiveStyle}`);
+        }
+    }
+    _restoreAdaptiveStatusAreaColors() {
+        const snapshots = this._statusAreaStyleSnapshots;
+        if (!snapshots) return;
+
+        for (const [indicator, originalStyle] of snapshots.entries()) {
+            try {
+                if (indicator && !indicator.is_finalized?.())
+                    indicator.set_style(originalStyle ?? null);
+            } catch (e) {}
+        }
+
+        snapshots.clear();
+    }
+
+    _updatePanelAdaptiveColor() {
+        const mc = this._extension?._masterContainer;
+        if (mc && this._masterContainerBaseStyle) {
+            mc.style = this._composeMasterContainerStyle(
+                this._masterContainerBaseStyle,
+            );
+        }
+
+        this._updateAdaptiveStatusAreaColors();
+    }
     _createMasterContainer() {
         this._extension._masterContainer = new St.BoxLayout({
             name: "panel",
@@ -426,6 +563,8 @@ export class LayoutManager {
         if (this._extension._taskbar?._geometry?.scheduleMeasure) {
             this._extension._taskbar._geometry.scheduleMeasure();
         }
+        // Keep status-area buttons in sync with panel settings.
+        this._updateAdaptiveStatusAreaColors();
     }
 
     _restoreOriginalLayout() {
@@ -490,28 +629,21 @@ export class LayoutManager {
     }
 
     _setPanelInputPassthrough(isDynamic) {
-        if (
-            !Main.panel ||
-            this._originalPanelReactive === null
-        ) {
+        if (!Main.panel || this._originalPanelReactive === null) {
             return;
         }
 
-        Main.panel.reactive = isDynamic
-            ? false
-            : this._originalPanelReactive;
+        Main.panel.reactive = isDynamic ? false : this._originalPanelReactive;
     }
 
     _restorePanelInputState() {
-        if (
-            Main.panel &&
-            this._originalPanelReactive !== null
-        ) {
+        if (Main.panel && this._originalPanelReactive !== null) {
             Main.panel.reactive = this._originalPanelReactive;
         }
     }
 
     _cleanup() {
+        this._restoreAdaptiveStatusAreaColors();
         const ext = this._extension;
 
         const safeDestroy = (actor) => {

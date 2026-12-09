@@ -422,6 +422,14 @@ export class ElementRouter {
                     });
                     child._visibilitySignalId = sigId;
                 }
+
+                // Refresh adaptive status colors after addToStatusArea() completes.
+                // The statusArea[role] entry is assigned immediately after the
+                // intercepted panel-box insertion returns, so defer this scan to idle.
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    this._extension?._layoutManager?._updateAdaptiveStatusAreaColors?.();
+                    return GLib.SOURCE_REMOVE;
+                });
             }
         } catch (e) {}
     }
