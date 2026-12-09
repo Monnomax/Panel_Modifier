@@ -45,6 +45,7 @@ export class AutoHideManager {
             this._signals.push({
                 obj: Main.panel,
                 id: Main.panel.connect("notify::visible", () => {
+
                     if (
                         !this._autohideEnabled ||
                         (!this._overviewExitPending &&
@@ -359,6 +360,7 @@ export class AutoHideManager {
             if (isNaN(destination)) return;
         }
 
+
         panelBox.remove_all_transitions();
 
         const targetOpacity = destination === this._yShow ? 255 : 50;
@@ -587,6 +589,9 @@ export class AutoHideManager {
             this._overviewExitTimeoutId = null;
         }
 
+        // Restore Panel Modifier geometry before calculating autohide coordinates.
+        this._extension?._layoutManager?._applyPanelWidth?.();
+
         this._overviewExitPending = false;
         this._applyAutohideAfterOverview();
         if (Main.panel) Main.panel.visible = true;
@@ -597,9 +602,15 @@ export class AutoHideManager {
         this._clearShowTimeout();
         this._clearHideTimeout();
 
-        if (this._isMouseOverPanel()) {
+        const mouseOverPanel = this._isMouseOverPanel();
+        const shouldHideIntelligently = mouseOverPanel
+            ? false
+            : this._shouldHideIntelligently();
+
+
+        if (mouseOverPanel) {
             this._showPanel(true);
-        } else if (this._shouldHideIntelligently()) {
+        } else if (shouldHideIntelligently) {
             this._hidePanel(true);
         } else {
             this._showPanel(true);
