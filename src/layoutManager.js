@@ -191,23 +191,101 @@ export class LayoutManager {
 
     _updateAdaptiveStatusAreaColors() {
         const statusArea = Main.panel?.statusArea;
-        if (!statusArea) return;
+        if (!statusArea) {
+            this._restoreAdaptiveStatusAreaColors();
+            return;
+        }
 
         if (!this._statusAreaStyleSnapshots)
             this._statusAreaStyleSnapshots = new Map();
+        if (!this._statusAreaContentStyleSnapshots)
+            this._statusAreaContentStyleSnapshots = new Map();
+        if (!this._workspaceDotStyleSnapshots)
+            this._workspaceDotStyleSnapshots = new Map();
 
-        // Discover standard GNOME and third-party PanelMenu.Button actors.
-        // Media Label is excluded because it owns its own adaptive palette and
-        // hover/pressed background controller.
-        const targets = new Set();
+        const adaptiveStyle = this._getAdaptiveStatusAreaBackgroundStyle();
+        const colorMatch = adaptiveStyle?.match(
+            /rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)/,
+        );
 
+        if (!adaptiveStyle || !colorMatch) {
+            this._restoreAdaptiveStatusAreaColors();
+            return;
+        }
+
+        // Select a foreground using WCAG relative luminance. The crossover
+        // point (~0.177) balances contrast for #323232 and #c8c8c8.
+        const toLinear = (channel) => {
+            const value = Number(channel) / 255;
+            return value <= 0.04045
+                ? value / 12.92
+                : Math.pow((value + 0.055) / 1.055, 2.4);
+        };
+        const red = toLinear(colorMatch[1]);
+        const green = toLinear(colorMatch[2]);
+        const blue = toLinear(colorMatch[3]);
+        const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+        const foregroundColor = luminance >= 0.177
+            ? "rgba(50, 50, 50, 1)"
+            : "rgba(200, 200, 200, 1)";
+
+        const applyActorStyle = (actor, snapshots, extraStyle) => {
+            if (!actor || actor.is_finalized?.() || actor.is_destroyed?.() ||
+                typeof actor.set_style !== "function") {
+                return;
+            }
+
+            if (!snapshots.has(actor)) {
+                let originalStyle = null;
+                try {
+                    originalStyle = actor.get_style?.() ?? null;
+                } catch (e) {}
+                snapshots.set(actor, originalStyle);
+            }
+
+            const originalStyle = snapshots.get(actor);
+            const baseStyle = originalStyle
+                ? `${originalStyle}${originalStyle.trimEnd().endsWith(";") ? "" : ";"} `
+                : "";
+            actor.set_style(`${baseStyle}${extraStyle}`);
+        };
+
+        const visitActors = (root, callback) => {
+            if (!root) return;
+
+            const stack = [root];
+            const visited = new Set();
+            while (stack.length > 0) {
+                const actor = stack.pop();
+                if (!actor || visited.has(actor) || actor.is_finalized?.() ||
+                    actor.is_destroyed?.()) {
+                    continue;
+                }
+                visited.add(actor);
+                if (root !== Main.panel)
+                    this._observeAdaptiveStatusAreaActor(actor);
+                callback(actor);
+
+                let children = [];
+                try {
+                    children = actor.get_children?.() ?? [];
+                } catch (e) {}
+                for (const child of children)
+                    stack.push(child);
+            }
+        };
+
+        const foregroundStyle = `color: ${foregroundColor} !important;`;
+
+        // Apply adaptive backgrounds to every standard and third-party
+        // PanelMenu.Button in the status area. Media Label owns its own palette.
         for (const [role, indicator] of Object.entries(statusArea)) {
-            if (
-                !indicator ||
-                indicator.is_finalized?.() ||
-                indicator.is_destroyed?.()
-            )
+            if (!indicator || indicator.is_finalized?.() || indicator.is_destroyed?.())
                 continue;
+
+            // Vitals resets its panel-label style on every sensor refresh.
+            if (role === "vitalsMenu")
+                this._installVitalsAdaptiveForegroundHook(indicator);
 
             const isMediaLabel =
                 /media[-_]label@local/i.test(role) ||
@@ -222,59 +300,199 @@ export class LayoutManager {
                 continue;
             }
 
-            // GNOME draws the date-menu background on the .clock label, not
-            // on DateMenuButton itself. This keeps the DND/messages indicator
-            // outside the highlighted background, as intended by the Shell theme.
-            const target =
-                role === "dateMenu"
-                    ? (indicator._clockDisplay ?? indicator)
-                    : indicator;
+            // GNOME draws the date-menu background on the .clock label itself.
+            const target = role === "dateMenu"
+                ? (indicator._clockDisplay ?? indicator)
+                : indicator;
 
-            if (
-                target &&
-                typeof target.set_style === "function" &&
-                !target.is_finalized?.() &&
-                !target.is_destroyed?.()
-            ) {
-                targets.add(target);
-            }
+            if (!target || typeof target.set_style !== "function") continue;
+
+            const targetStyle = role === "dateMenu"
+                ? `${adaptiveStyle} ${foregroundStyle}`
+                : adaptiveStyle;
+            applyActorStyle(target, this._statusAreaStyleSnapshots, targetStyle);
+
+            // Match the user's .panel-button StLabel / StIcon rules, but only
+            // recolor actual label and icon actors inside this status button.
+            visitActors(indicator, (actor) => {
+                if (actor === indicator || actor === target) return;
+
+                const typeName = actor.constructor?.$gtype?.name ?? "";
+                const isLabel =
+                    typeName === "StLabel" || typeof actor.get_text === "function";
+                const isIcon =
+                    typeName === "StIcon" ||
+                    typeof actor.set_icon_size === "function" ||
+                    actor.has_style_class_name?.("system-status-icon");
+
+                if (isLabel || isIcon) {
+                    applyActorStyle(
+                        actor,
+                        this._statusAreaContentStyleSnapshots,
+                        foregroundStyle,
+                    );
+                }
+            });
         }
 
-        const adaptiveStyle = this._getAdaptiveStatusAreaBackgroundStyle();
-
-        for (const target of targets) {
-            if (!this._statusAreaStyleSnapshots.has(target)) {
-                let originalStyle = null;
-                try {
-                    originalStyle = target.get_style?.() ?? null;
-                } catch (e) {}
-                this._statusAreaStyleSnapshots.set(target, originalStyle);
+        // The workspace dots are not status-area buttons, so find them on the
+        // panel tree separately and give them the same adaptive foreground color.
+        visitActors(Main.panel, (actor) => {
+            if (actor.has_style_class_name?.("workspace-dot")) {
+                applyActorStyle(
+                    actor,
+                    this._workspaceDotStyleSnapshots,
+                    `background-color: ${foregroundColor} !important;`,
+                );
             }
-
-            const originalStyle = this._statusAreaStyleSnapshots.get(target);
-            if (!adaptiveStyle) {
-                target.set_style(originalStyle ?? null);
-                continue;
-            }
-
-            const baseStyle = originalStyle
-                ? `${originalStyle}${originalStyle.trimEnd().endsWith(";") ? "" : ";"} `
-                : "";
-            target.set_style(`${baseStyle}${adaptiveStyle}`);
-        }
+        });
     }
-    _restoreAdaptiveStatusAreaColors() {
-        const snapshots = this._statusAreaStyleSnapshots;
-        if (!snapshots) return;
+    _installVitalsAdaptiveForegroundHook(indicator) {
+        if (!indicator || typeof indicator._updateDisplay !== "function")
+            return;
 
-        for (const [indicator, originalStyle] of snapshots.entries()) {
+        if (!this._vitalsForegroundHooks)
+            this._vitalsForegroundHooks = new Map();
+
+        const existing = this._vitalsForegroundHooks.get(indicator);
+        if (existing && indicator._updateDisplay === existing.wrapper)
+            return;
+
+        const original = indicator._updateDisplay;
+        const layoutManager = this;
+
+        const wrapper = function (...args) {
+            const result = original.apply(this, args);
+
+            // Vitals assigns hotLabel.style during each sensor update. Coalesce
+            // all updates from one query into a single foreground refresh at idle.
+            if (!layoutManager._vitalsForegroundRefreshId) {
+                layoutManager._vitalsForegroundRefreshId = GLib.idle_add(
+                    GLib.PRIORITY_DEFAULT,
+                    () => {
+                        layoutManager._vitalsForegroundRefreshId = 0;
+                        if (layoutManager._extension)
+                            layoutManager._updateAdaptiveStatusAreaColors();
+                        return GLib.SOURCE_REMOVE;
+                    },
+                );
+            }
+
+            return result;
+        };
+
+        indicator._updateDisplay = wrapper;
+        this._vitalsForegroundHooks.set(indicator, { original, wrapper });
+    }
+
+    _scheduleAdaptiveStatusAreaRefresh() {
+        if (this._adaptiveStatusAreaRefreshId || !this._extension)
+            return;
+
+        this._adaptiveStatusAreaRefreshId = GLib.idle_add(
+            GLib.PRIORITY_DEFAULT,
+            () => {
+                this._adaptiveStatusAreaRefreshId = 0;
+
+                const settings = this._extension?._settings;
+                if (settings?.get_boolean("panel-adaptive-color-enabled"))
+                    this._updateAdaptiveStatusAreaColors();
+
+                return GLib.SOURCE_REMOVE;
+            },
+        );
+    }
+
+    _observeAdaptiveStatusAreaActor(actor) {
+        if (!actor || actor.is_finalized?.() || actor.is_destroyed?.() ||
+            typeof actor.connect !== "function") {
+            return;
+        }
+
+        if (!this._adaptiveStatusAreaTreeObservers)
+            this._adaptiveStatusAreaTreeObservers = new Map();
+
+        if (this._adaptiveStatusAreaTreeObservers.has(actor))
+            return;
+
+        // Bluetooth and other Quick Settings indicators can create new St.Icon
+        // actors after the initial palette pass. Observe the actor tree and
+        // refresh once the new children have completed their construction.
+        const signalIds = [];
+        const onTreeChanged = () => this._scheduleAdaptiveStatusAreaRefresh();
+
+        try {
+            signalIds.push(actor.connect("child-added", onTreeChanged));
+        } catch (e) {}
+
+        try {
+            signalIds.push(actor.connect("child-removed", onTreeChanged));
+        } catch (e) {}
+
+        if (signalIds.length > 0)
+            this._adaptiveStatusAreaTreeObservers.set(actor, signalIds);
+    }
+
+    _stopAdaptiveStatusAreaTreeObserver() {
+        if (this._adaptiveStatusAreaRefreshId) {
+            GLib.source_remove(this._adaptiveStatusAreaRefreshId);
+            this._adaptiveStatusAreaRefreshId = 0;
+        }
+
+        const observers = this._adaptiveStatusAreaTreeObservers;
+        if (!observers)
+            return;
+
+        for (const [actor, signalIds] of observers) {
+            for (const signalId of signalIds) {
+                try {
+                    if (actor && !actor.is_finalized?.() && !actor.is_destroyed?.())
+                        actor.disconnect(signalId);
+                } catch (e) {}
+            }
+        }
+
+        observers.clear();
+    }
+
+    _restoreAdaptiveStatusAreaColors() {
+        // Cancel any queued Vitals refresh before restoring its original method.
+        if (this._vitalsForegroundRefreshId) {
+            GLib.source_remove(this._vitalsForegroundRefreshId);
+            this._vitalsForegroundRefreshId = 0;
+        }
+
+        // Restore Vitals' instance method without disturbing a later third-party wrapper.
+        for (const [indicator, hook] of this._vitalsForegroundHooks ?? []) {
             try {
-                if (indicator && !indicator.is_finalized?.())
-                    indicator.set_style(originalStyle ?? null);
+                if (indicator && indicator._updateDisplay === hook.wrapper)
+                    indicator._updateDisplay = hook.original;
             } catch (e) {}
         }
+        this._vitalsForegroundHooks?.clear();
 
-        snapshots.clear();
+        this._stopAdaptiveStatusAreaTreeObserver();
+
+        const restoreSnapshots = (snapshots) => {
+            if (!snapshots) return;
+
+            for (const [actor, originalStyle] of snapshots.entries()) {
+                try {
+                    if (actor && !actor.is_finalized?.() && !actor.is_destroyed?.() &&
+                        typeof actor.set_style === "function") {
+                        actor.set_style(originalStyle ?? null);
+                    }
+                } catch (e) {}
+            }
+
+            snapshots.clear();
+        };
+
+        // These maps contain disjoint actors: button backgrounds / clock label,
+        // labels and icons inside buttons, and the workspace indicator dots.
+        restoreSnapshots(this._statusAreaStyleSnapshots);
+        restoreSnapshots(this._statusAreaContentStyleSnapshots);
+        restoreSnapshots(this._workspaceDotStyleSnapshots);
     }
 
     _updatePanelAdaptiveColor() {
